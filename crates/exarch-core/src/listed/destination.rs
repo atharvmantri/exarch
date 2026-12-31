@@ -547,6 +547,28 @@ pub(super) fn judge(
     judge_within(manifest, config, dest, check, declared, &budget)
 }
 
+/// Whether any ancestor of a landing already exists as a symlink in `dest`.
+/// When symlinks are allowed, traversing one can alias two archive paths
+/// even when the archive itself contains no symlink entry (#1666).
+fn has_dest_symlink(landings: &[Landing<'_>], dest: &Path) -> bool {
+    let mut seen: HashSet<&Path> = HashSet::new();
+    for landing in landings {
+        for ancestor in landing.path().as_path().ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() || !seen.insert(ancestor) {
+                break;
+            }
+            if dest
+                .join(ancestor)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// [`judge`], whose replays make no more lookups than `budget` holds. A replay
 /// that runs out decides nothing, which leaves the static verdict standing.
 fn judge_within(
@@ -578,7 +600,8 @@ fn judge_within(
         ManifestEntryKind::File { .. } | ManifestEntryKind::Hardlink { .. } => {
             names_a_directory(&entry.path)
         }
-    });
+    }) || (config.allowed.symlinks == Admit::Allow
+        && has_dest_symlink(&landings, root.dest().as_path()));
     if standing.is_ok()
         && !left_out
         && !needs_replay
@@ -1479,5 +1502,52 @@ mod keepable_tests {
             dev: 1,
             ino: 2
         })));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod dest_symlink_tests {
+    use super::*;
+    use crate::ArchiveType;
+    use crate::inspection::ArchiveEntry;
+    use crate::inspection::ArchiveManifest;
+    use crate::inspection::ManifestEntryKind;
+
+    #[test]
+    fn replays_when_destination_symlink_aliases_archive_paths() {
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+        std::os::unix::fs::symlink(".", dest.path().join("c")).unwrap();
+
+        let mut manifest = ArchiveManifest::new(ArchiveType::Tar);
+        for path in ["notes.txt", "b", "c/b/a"] {
+            manifest
+                .add_entry(ArchiveEntry::new(
+                    PathBuf::from(path),
+                    ManifestEntryKind::File {
+                        size: crate::Uncompressed(3),
+                    },
+                ))
+                .unwrap();
+        }
+        let mut config = SecurityConfig::default();
+        config.allowed.symlinks = Admit::Allow;
+
+        let judged = judge(
+            &manifest,
+            &config,
+            dest.path(),
+            DestinationCheck::Replaceable,
+            Some(ExistingFiles::Overwrite),
+        )
+        .unwrap();
+        assert!(
+            judged.replayed.is_some(),
+            "expected replay for dest symlink"
+        );
+        assert!(
+            judged.verdict.is_err(),
+            "expected conflict through destination symlink c -> ."
+        );
     }
 }
